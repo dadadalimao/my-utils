@@ -153,7 +153,8 @@ function Invoke-MergeWithFallbackCommit {
     Write-Host "[调试] 合并命令: git merge $SourceBranch --no-ff -m `"$($mergeMessages[0])`"" -ForegroundColor DarkGray
     Write-Host "正在合并 $SourceBranch 到 $TargetBranch 分支..." -ForegroundColor Cyan
     Write-Host "[命令] git merge $SourceBranch --no-ff -m `"$($mergeMessages[0])`"" -ForegroundColor DarkGray
-    git merge $SourceBranch --no-ff -m $mergeMessages[0]
+    # Git 输出只用于显示，避免与布尔返回值组成非空数组而被判为成功。
+    git merge $SourceBranch --no-ff -m $mergeMessages[0] | Out-Host
     if ($LASTEXITCODE -eq 0) {
         return $true
     }
@@ -175,7 +176,7 @@ function Invoke-MergeWithFallbackCommit {
     for ($i = 1; $i -lt $mergeMessages.Count; $i++) {
         $retryMessage = $mergeMessages[$i]
         Write-Host "[命令] git commit -m `"$retryMessage`"" -ForegroundColor DarkGray
-        git commit -m $retryMessage
+        git commit -m $retryMessage | Out-Host
         if ($LASTEXITCODE -eq 0) {
             Write-Host "提交信息回退成功: $retryMessage" -ForegroundColor Green
             return $true
@@ -350,15 +351,12 @@ try {
     Write-Host ""
     Write-Host "[调试] 即将合并: $CURRENT_BRANCH 到 test" -ForegroundColor Yellow
     if (-not (Invoke-MergeWithFallbackCommit -SourceBranch $CURRENT_BRANCH -TargetBranch "test")) {
-        Write-Host "错误: 合并失败，可能存在冲突。请手动解决" -ForegroundColor Red
-        Write-Host "使用 'git merge --abort' 可以取消合并" -ForegroundColor Yellow
-        Write-Host "[调试] 正在返回 $CURRENT_BRANCH 分支..." -ForegroundColor Yellow
-        Write-Host "[命令] git checkout $CURRENT_BRANCH" -ForegroundColor DarkGray
-        git checkout $CURRENT_BRANCH
-        # 如果暂存了，恢复暂存的更改
+        Write-Host "错误: 合并失败，未推送 test 分支。已停留在 test 分支。" -ForegroundColor Red
+        if (Test-MergeInProgress) {
+            Write-Host "请手动完成合并，或使用 'git merge --abort' 取消合并。" -ForegroundColor Yellow
+        }
         if ($hasStashed) {
-            Write-Host "正在恢复暂存的更改..." -ForegroundColor Yellow
-            git stash pop 2>&1 | Out-Null
+            Write-Host "本地更改仍在 stash 中，请切回 $CURRENT_BRANCH 后再恢复。" -ForegroundColor Yellow
         }
         exit 1
     }
@@ -388,7 +386,8 @@ try {
     Write-Host "[命令] git checkout $CURRENT_BRANCH" -ForegroundColor DarkGray
     git checkout $CURRENT_BRANCH
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "警告: 返回 $CURRENT_BRANCH 分支失败，请手动切换" -ForegroundColor Yellow
+        Write-Host "错误: test 已推送，但返回 $CURRENT_BRANCH 分支失败，请手动切换" -ForegroundColor Red
+        exit 1
     }
     else {
         # 如果暂存了，恢复暂存的更改
@@ -397,7 +396,8 @@ try {
             Write-Host "[命令] git stash pop" -ForegroundColor DarkGray
             git stash pop
             if ($LASTEXITCODE -ne 0) {
-                Write-Host "警告: 恢复暂存的更改时出现问题，请手动检查" -ForegroundColor Yellow
+                Write-Host "错误: test 已推送，但恢复暂存的更改失败，请手动检查" -ForegroundColor Red
+                exit 1
             }
             else {
                 Write-Host "已恢复暂存的更改" -ForegroundColor Green
