@@ -35,7 +35,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.execute.side_effect = execute
         results = await asyncio.gather(api.ssh_exec('stp-blade02', 'hostname'),
                                        api.ssh_pm2_logs('dev5', lines=42))
-        self.assertEqual(results, ['hostname', 'pm2 logs xlapi --lines 42 --nostream'])
+        self.assertEqual(results, ['hostname', '/home/stp/.nvm/versions/node/v18.20.8/bin/node /home/stp/.nvm/versions/node/v18.20.8/bin/pm2 logs xlapi --lines 42 --nostream'])
         self.assertEqual(set(await api.ssh_list_sessions()), {'dev5', 'stp-blade02'})
         self.blade.skip_until = 123
         await api.ssh_disconnect('dev5')
@@ -106,3 +106,35 @@ broker.request('ssh_disconnect', args)
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+class LoginTests(unittest.TestCase):
+    def setUp(self):
+        self.prompt = self.enterContext(patch.object(s, 'dialog', return_value=b'test'))
+        self.transport = Mock()
+        self.login = s.Password(dict(user='u', hostname='test', port='22'), 'test')
+        self.denied = s.paramiko.AuthenticationException('Authentication failed.')
+
+    def test_third_success(self):
+        self.transport.auth_password.side_effect = [self.denied, self.denied, []]
+        self.login.authenticate(self.transport)
+        self.assertEqual(self.prompt.call_count, 3)
+
+    def test_three_rejections(self):
+        self.transport.auth_password.side_effect = self.denied
+        with self.assertRaisesRegex(s.paramiko.AuthenticationException, '3'):
+            self.login.authenticate(self.transport)
+        self.assertEqual(self.prompt.call_count, 3)
+
+    def test_cancel_after_rejection(self):
+        self.prompt.side_effect = [b'test', RuntimeError('cancel')]
+        self.transport.auth_password.side_effect = self.denied
+        with self.assertRaises(RuntimeError):
+            self.login.authenticate(self.transport)
+        self.transport.auth_password.assert_called_once()
+
+    def test_timeout(self):
+        self.transport.auth_password.side_effect = s.paramiko.AuthenticationException('Authentication timeout.')
+        with self.assertRaises(s.paramiko.AuthenticationException):
+            self.login.authenticate(self.transport)
+        self.prompt.assert_called_once()

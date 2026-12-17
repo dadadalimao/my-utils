@@ -30,8 +30,25 @@ class Password:
 
     def authenticate(self, transport):
         user = self.cfg['user']
-        pwd = dialog('password', 'SSH 登录 · '+self.alias, f"{user}@{self.cfg['hostname']}:{self.cfg['port']}\n请输入 SSH 密码")
-        transport.auth_password(user, pwd.decode(), fallback=False)
+        address = f"{user}@{self.cfg['hostname']}:{self.cfg['port']}"
+        for attempt in range(1, 4):
+            prompt = '请输入 SSH 密码' if attempt == 1 else '上次认证未通过，请重新输入 SSH 密码'
+            pwd = dialog('password', 'SSH 登录 · '+self.alias, f'{address}\n{prompt}（第 {attempt}/3 次）')
+            try:
+                remaining = transport.auth_password(user, pwd.decode(), fallback=False)
+            except paramiko.AuthenticationException as exc:
+                # Paramiko also uses this exception for timeouts and transport errors.
+                if (type(exc) is not paramiko.AuthenticationException
+                        or str(exc) != 'Authentication failed.' or not transport.is_active()):
+                    raise
+                if attempt == 3:
+                    raise paramiko.AuthenticationException('SSH 密码认证连续 3 次被拒绝') from None
+            else:
+                if remaining or not transport.is_authenticated():
+                    raise paramiko.AuthenticationException('SSH 登录未完成，可能需要额外认证')
+                return
+            finally:
+                del pwd
 
 
 class Tunnel:
@@ -175,7 +192,7 @@ class Session:
                 raise PermissionError('仅允许查看 dev5 的 xlapi 日志')
             if type(lines) is not int or not 1 <= lines <= 1000:
                 raise ValueError('日志行数必须为 1–1000 的整数')
-            command = f'pm2 logs xlapi --lines {lines} --nostream'
+            command = f'/home/stp/.nvm/versions/node/v18.20.8/bin/node /home/stp/.nvm/versions/node/v18.20.8/bin/pm2 logs xlapi --lines {lines} --nostream'
         elif self.policy['mode'] != 'full' or (sudo and not self.policy['allow_sudo']):
             raise PermissionError('此主机不允许执行命令，请使用 ssh_pm2_logs')
         if not command or not command.strip() or not 1 <= timeout <= 600:
