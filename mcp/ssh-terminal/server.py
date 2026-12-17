@@ -1,5 +1,6 @@
-import atexit, json, secrets, shlex, subprocess, sys, threading, time
+﻿import atexit, json, secrets, shlex, subprocess, sys, threading, time
 from pathlib import Path
+import socket
 import paramiko
 from mcp.server.fastmcp import FastMCP
 
@@ -7,6 +8,7 @@ app = FastMCP('ssh-terminal')
 HOST = 'stp-blade02'
 clients = []
 lock = threading.RLock()
+skip_until = 0.0
 
 
 def dialog(mode, title, text):
@@ -32,9 +34,47 @@ class Password:
         transport.auth_password(user, pwd.decode(), fallback=False)
 
 
-def connect(alias, seen):
-    if alias in seen or len(seen) >= 5:
-        raise ValueError('跳板链异常')
+class Tunnel:
+    # Windows select() supports sockets but not OpenSSH's stdio pipes.
+    def __init__(self, jump, host, port):
+        self.proc = subprocess.Popen(['ssh.exe', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
+            '-oConnectTimeout=15', '-W', f'{host}:{port}', jump], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, bufsize=0, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.sock, self.bridge = socket.socketpair()
+        for fn in (self.read, self.write):
+            threading.Thread(target=self.pump, args=(fn,), daemon=True).start()
+
+    def pump(self, fn):
+        try:
+            fn()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.bridge.close()
+
+    def read(self):
+        while data := self.proc.stdout.read(65536):
+            self.bridge.sendall(data)
+
+    def write(self):
+        while data := self.bridge.recv(65536):
+            while data:
+                data = data[self.proc.stdin.write(data):]
+
+    def close(self):
+        self.sock.close()
+        self.bridge.close()
+        self.proc.kill()
+        self.proc.wait()
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+
+
+tunnel = None
+
+
+def connect(alias):
+    global tunnel
     cfg = config(alias)
     host, port = cfg['hostname'], int(cfg['port'])
     sock = None
@@ -42,15 +82,14 @@ def connect(alias, seen):
         parts = cfg['proxycommand'].split()
         if len(parts) != 4 or parts[1:3] != ['-W', '%h:%p'] or parts[3].startswith('-'):
             raise ValueError('仅支持 ssh -W %h:%p 跳板主机')
-        parent = connect(parts[3], seen | {alias})
-        sock = parent.get_transport().open_channel('direct-tcpip', (host, port), ('127.0.0.1', 0), timeout=15)
+        tunnel = Tunnel(parts[3], host, port)
+        sock = tunnel.sock
     elif 'proxyjump' in cfg:
         raise ValueError('未支持 ProxyJump，拒绝直连')
     client = paramiko.SSHClient()
     clients.append(client)
     client.load_host_keys(str(Path.home()/'.ssh'/'known_hosts'))
-    auth = {'auth_strategy': Password(cfg)} if alias == HOST else {'key_filename': str(Path(cfg['identityfile']).expanduser()), 'look_for_keys': False}
-    client.connect(host, port, username=cfg['user'], sock=sock, timeout=15, banner_timeout=15, auth_timeout=30, **auth)
+    client.connect(host, port, username=cfg['user'], sock=sock, timeout=15, banner_timeout=15, auth_timeout=30, auth_strategy=Password(cfg))
     client.get_transport().set_keepalive(30)
     return client
 
@@ -58,9 +97,14 @@ def connect(alias, seen):
 @app.tool()
 def ssh_disconnect() -> str:
     '''断开目标和跳板连接。'''
+    global tunnel, skip_until
     with lock:
+        skip_until = 0.0
         while clients:
             clients.pop().close()
+        if tunnel:
+            tunnel.close()
+            tunnel = None
     return '已断开'
 
 
@@ -72,7 +116,7 @@ def session():
         return clients[-1]
     ssh_disconnect()
     try:
-        return connect(HOST, set())
+        return connect(HOST)
     except Exception:
         ssh_disconnect()
         raise
@@ -86,6 +130,26 @@ def ssh_connect() -> str:
         return HOST + ' 已连接'
 
 
+@app.tool()
+def ssh_restore_sudo_confirmation() -> str:
+    """立即恢复每次 sudo 命令的本机确认。"""
+    global skip_until
+    with lock:
+        skip_until = 0.0
+    return '已恢复逐次确认'
+
+
+def confirm_sudo(command):
+    global skip_until
+    if time.monotonic() < skip_until:
+        return
+    choice = dialog('confirm', '确认 sudo · '+HOST, '以 root 执行以下命令？\n\n'+command)
+    if choice == b'skip15':
+        skip_until = time.monotonic() + 900
+    elif choice != b'yes':
+        raise RuntimeError('未确认 sudo 命令')
+
+
 def run(command, sudo, timeout):
     if not command.strip() or not 1 <= timeout <= 600:
         raise ValueError('命令不能为空，超时范围 1–600 秒')
@@ -95,7 +159,7 @@ def run(command, sudo, timeout):
         if sudo:
             if len(command) > 500 or command.count('\n') > 12 or any(len(s)>100 for s in command.splitlines()):
                 raise ValueError('请缩短命令以便在本机审核')
-            dialog('confirm', '确认 sudo · '+HOST, '以 root 执行以下命令？\n\n'+command)
+            confirm_sudo(command)
             command = 'sudo -k -S -p '+marker.decode()+' -- /bin/sh -c '+shlex.quote('exec </dev/null\n'+command)
         with transport.open_session(timeout=15) as ch:
             ch.settimeout(15)
