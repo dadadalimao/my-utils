@@ -1,0 +1,15 @@
+{
+  "stp-blade02": {
+    "mode": "full",
+    "allow_sudo": true
+  },
+  "dev5": {
+    "ssh_alias": "stp",
+    "username": "stp",
+    "mode": "pm2_logs_only",
+    "allow_sudo": false,
+    "pm2_apps": [
+      "xlapi"
+    ]
+  }
+}

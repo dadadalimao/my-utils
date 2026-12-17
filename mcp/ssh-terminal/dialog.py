@@ -2,6 +2,12 @@
 from tkinter import simpledialog, ttk
 
 mode, title, text = json.load(sys.stdin)
+if mode == 'password' and sys.platform == 'win32':
+    # Disable IME only in this dialog thread, before Tk creates its first window.
+    import ctypes
+    if not ctypes.windll.imm32.ImmDisableIME(ctypes.windll.kernel32.GetCurrentThreadId()):
+        text += '\n未能禁用输入法，请手动切换至英文。'
+
 root = tk.Tk()
 root.withdraw()
 root.attributes('-topmost', True)
